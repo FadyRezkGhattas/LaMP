@@ -15,3 +15,6 @@ accelerate
 safetensors
 sacrebleu
 rouge-score
+matploblib
+lmdb
+tensorfn
