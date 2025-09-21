@@ -57,17 +57,22 @@ parser.add_argument('--diff_ckpt', type=str, default='/home/CORP/fady.rezk/Deskt
 parser.add_argument('--diff_hdim', type=int, default=7680, help='hidden dim of diff net')
 parser.add_argument('--diff_nhids', type=int, default=3, help='num of hidden layers in diff net')
 parser.add_argument('--diff_odim', type=int, default=2592, help='size of input and output dimensionality of the diffusion model')
-parser.add_argument('--cand_size', type=int, default=20, help='size of input and output dimensionality of the diffusion model')
+parser.add_argument('--cand_size', type=int, default=1, help='size of input and output dimensionality of the diffusion model')
 parser.add_argument('--timestep_dps', type=int, default=10, help='size of input and output dimensionality of the diffusion model')
 
 def collect_grads(model):
-    """Collect gradients from all parameters"""
-    vector_params = torch.tensor([]).to()
+    """Collects gradients from adapter parameters."""
+    grad_list = []
+    # Ensure you are iterating over the correct model that has the adapter loaded
     for name, param in model.named_parameters():
         if name in ADAPTERS_KEYS:
-            grads = torch.nn.utils.parameters_to_vector(param)
-            vector_params = torch.concat((vector_params.to(grads.device), grads), dim=0)
-    return vector_params
+            grad_list.append(param.grad.data.view(-1)) # Flatten and append
+            
+    if not grad_list:
+        return torch.tensor([]) # Return empty tensor if no grads found
+        
+    return torch.cat(grad_list)
+
 
 def get_loss_grads(model, adapter, batch, mean, std):
     scaler = GradScaler()
@@ -91,8 +96,12 @@ def get_loss_grads(model, adapter, batch, mean, std):
         loss = model(**batch)[0]
     scaler.scale(loss).backward()
     grads = collect_grads(model)
+
+    # CRITICAL: Scale gradient back to the normalized space
+    grads_normalized = grads * std.to(grads.device)
+    
     model.eval()
-    return loss.item(), grads
+    return loss.item(), grads_normalized
 
 def eval_adapters_losses_user(opts, original_model, collator, profile_data, gaussian_diff, diffusion_net, get_loss_grads_):
     original_model = original_model.to(dtype=torch.bfloat16, device='cuda')
@@ -102,43 +111,10 @@ def eval_adapters_losses_user(opts, original_model, collator, profile_data, gaus
     adapters, losses = posterior_sample(gaussian_diff, diffusion_net, original_model, get_loss_grads_, batch, opts.cand_size, opts.timestep_dps)
     return adapters, losses
 
-def eval_adapters_accuracies_user(opts, output_dir, original_model, collator, tokenizer, compute_metrics, adapters, profile_data):
-    support_acc_args = Seq2SeqTrainingArguments(
-        output_dir = output_dir,
-        do_eval = True,
-        per_device_eval_batch_size = opts.per_device_batch_size,
-        generation_num_beams = 1,
-        predict_with_generate = True,
-        eval_accumulation_steps = 1,
-        generation_max_length = opts.max_generation_length,
-        disable_tqdm=True,
-        bf16=opts.use_bf16
-    )
-    acc_evaluator = Seq2SeqTrainer(
-        model = original_model,
-        args = support_acc_args,
-        data_collator = collator,
-        eval_dataset = profile_data,
-        tokenizer = tokenizer,
-        compute_metrics=compute_metrics
-    )
-    acc_evaluator.remove_callback(PrinterCallback)
-
-    # evaluate accuracy on these best k adapters
-    best_adapters_accuracies = []
-    for adapter_id in tqdm(range(len(adapters)), leave=False, desc=f'Top Adapters', position=1):
-        # insert adapter into model
-        _ = original_model.load_state_dict(adapters[adapter_id], strict=False)
-        
-        results = acc_evaluator.evaluate(profile_data)
-        adapter_selection_metric_val = results['eval_'+best_metric]
-        best_adapters_accuracies.append(adapter_selection_metric_val)
-    return best_adapters_accuracies
-
-def get_adapter_prediction(opts, original_model, tokenizer, adapters, adapter_id, query_data):
-    _ = original_model.load_state_dict(adapters[adapter_id], strict=False)
+def get_adapter_prediction(opts, original_model, tokenizer, adapter, query_data):
+    _ = original_model.load_state_dict(adapter, strict=False)
     # get query prediction
-    inputs = tokenizer(query_data[0]["source"], truncation=True, max_length=opts.max_length, return_tensors="pt").to('cuda')
+    inputs = tokenizer(query_data["source"], truncation=True, max_length=opts.max_length, return_tensors="pt").to('cuda')
     outputs = original_model.generate(**inputs, num_beams=opts.generation_num_beams, generation_config=generation_config, max_new_tokens=opts.max_generation_length)
     outputs = outputs.to('cpu')
     tokenized_prediction = F.pad(outputs[0], (tokenizer.pad_token_id, opts.max_generation_length - len(outputs[0])))
@@ -208,43 +184,48 @@ if __name__ == '__main__':
         # load user profile and query
         profile_data = GeneralSeq2SeqProfileDataset(task, prompt_generator, val=False, user_id=user_id, data=user_data[user_id], truncate_profile_size=opts.truncate_profile_size)
         profile_data = convert_to_hf_dataset(profile_data, cache_dir = opts.cache_dir).map(create_preprocessor(tokenizer = tokenizer, max_length = opts.max_length), batched=True)
-        query_data = GeneralSeq2SeqProfileDataset(task, prompt_generator, val=True, user_id=user_id, data=user_data[user_id])
-        txt_labels.append(query_data[0]['target'])
-        query_data = convert_to_hf_dataset(query_data, cache_dir = opts.cache_dir).map(create_preprocessor(tokenizer = tokenizer, max_length = opts.max_length), batched=True)
+        query_dataset = GeneralSeq2SeqProfileDataset(task, prompt_generator, val=True, user_id=user_id, data=user_data[user_id])
+        
+        user_query_preds = []
+        user_query_labels = []
+        user_support_perfs = []
 
         t0 = time.time()
-        # Get losses of all adapters
-        print("Posterior Sampling Start")
-        adapters, user_support_perf = eval_adapters_losses_user(opts, original_model, collator, profile_data, gaussian_diff, diffusion_net, get_loss_grads_)
-        # Tensorizing posterior samples
-        print("Tensorizing Posterior Samples")
-        if opts.reverse_z_score:
-            device = adapters[0].device
-            model_zoo = [mean.to(device) + (adapter*std.to(device)) for adapter in adapters]
-        adapters = []
-        for i in range(len(model_zoo)):
-            adapters.append(tensorize_loraxs_adapter(model_zoo[i], use_bf16=opts.use_bf16))
-        # Rank adapters using accuracies
-        adapters_accuracies = eval_adapters_accuracies_user(opts, output_dir, original_model, collator, tokenizer, compute_metrics, adapters, profile_data)
-        # Best adapter prediction
-        best_adapter_id = np.argmax(adapters_accuracies)
-        tokenized_prediction = get_adapter_prediction(opts, original_model, tokenizer, adapters, best_adapter_id, query_data)
+        for query_data in query_dataset:
+            user_query_labels.append(query_data['target'])
+            # Get losses of all adapters
+            adapters, user_support_perf = eval_adapters_losses_user(opts, original_model, collator, profile_data, gaussian_diff, diffusion_net, get_loss_grads_)
+            user_support_perfs.append(user_support_perf)
+            # Tensorizing posterior samples
+            if opts.reverse_z_score:
+                device = adapters[0].device
+                model_zoo = [mean.to(device) + (adapter*std.to(device)) for adapter in adapters]
+            else:
+                model_zoo = adapters
+            
+            curr_adapters = []
+            for i in range(len(model_zoo)):
+                curr_adapters.append(tensorize_loraxs_adapter(model_zoo[i], use_bf16=opts.use_bf16))
+            
+            tokenized_prediction = get_adapter_prediction(opts, original_model, tokenizer, curr_adapters[0], query_data)
+            user_query_preds.append(tokenized_prediction)
+        
         t1 = time.time()
 
-        tokenized_predictions.append(tokenized_prediction)
-        support_performance_all_users.append(user_support_perf)
+        tokenized_predictions.extend(user_query_preds)
+        support_performance_all_users.append(user_support_perfs)
+        txt_labels.extend(user_query_labels)
 
         # log user final results
-        txt_prediction = tokenizer.decode(tokenized_prediction, skip_special_tokens=True)
+        txt_predictions_user = tokenizer.batch_decode(user_query_preds, skip_special_tokens=True)
         if not os.path.exists(log_files_pth):
             os.makedirs(log_files_pth)
         with open(os.path.join(log_files_pth, f'{opts.exp_name}results_user_{user_id}.json'), 'w') as file:
             json.dump({
                 'user_ids': user_id,
-                'label': txt_labels[-1],
-                'pred': txt_prediction,
-                'user_train_perfs': user_support_perf,
-                'adapters_accuracies': adapters_accuracies,
+                'labels': user_query_labels,
+                'preds': txt_predictions_user,
+                'user_train_perfs': user_support_perfs,
                 'adapters_eval_time': t1-t0
             }, file, indent = 4)
     txt_predictions = tokenizer.batch_decode(tokenized_predictions, skip_special_tokens=True)

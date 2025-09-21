@@ -127,7 +127,7 @@ def posterior_sample(dm, net, model, get_loss_grads, support_batch, cand_size, t
             for j, adapter in tqdm(enumerate(x0_tweedie), total=len(x0_tweedie), desc='DPS Adapters', position=1, leave=False, ncols=80):
                 loss, grad = get_loss_grads(model, adapter, support_batch)
                 losses.append(loss)
-                mean_temp = mean[j] + beta[j] * grad
+                mean_temp = mean[j] - beta[j] * grad
                 means_temp.append(mean_temp)
             mean = torch.vstack(means_temp).to(device)
         if p_var == 'original':
