@@ -99,7 +99,7 @@ def train_val_split(dataset, val_size):
     return train_dataset, val_dataset
 
 class GeneralSeq2SeqProfilesDataset(Dataset):
-    def __init__(self, task, create_prompt, data=None, data_addr=None, truncate_profile_size=-1) -> None:
+    def __init__(self, task, create_prompt, data=None, data_addr=None, truncate_profile_size=-1, training_ratio=None, val=False) -> None:
         """
         Loads dataset from file or from address. Aggregates all user profiles as data[pomts/]
 
@@ -109,33 +109,52 @@ class GeneralSeq2SeqProfilesDataset(Dataset):
             - **data** (a list of dict) : Data to use for this dataset. If given, it's assumed to be a single user.
             - **data_addr** (str) : Path to the data file.
             - **truncate_profile_size** (int): The number of max samples to include from a user's profile. Ignored if < 1.
+            - **training_ratio** (float or None): A ratio to split each user's profile into training and validation sets. If None, no split will be performed.
+            - **val** (bool): If True and training_ratio is set, returns the validation split of the data. Otherwise, returns the training split.
         
         Returns:
             A dictionary containing the loaded dataset and its metadata
-
-        Example usage:
-
-            >>> from data.datasets import GeneralSeq2SeqProfilesDataset
-            >>> from prompts.prompts import create_prompt_generator
-            >>> prompt_generator = create_prompt_generator(...)
-            >>> dataset = GeneralSeq2SeqProfilesDataset('LaMP-2', prompt_generator, data_addr='./data_raw/user/LaMP_2/train_questions.json')
         """
         super().__init__()
         self.task = task
         self.create_prompt = create_prompt
+        self.training_ratio = training_ratio
+        self.val = val
 
-        assert (data is None and data_addr != '') or (data != '' and data_addr is None), "Either data or data_addr must be provided."
+        # Ensure that training_ratio and truncate_profile_size are not used simultaneously
+        assert not (self.training_ratio is not None and truncate_profile_size > 0), \
+            "training_ratio and truncate_profile_size cannot both be valid at the same time."
+
+        assert (data is None and data_addr is not None) or (data is not None and data_addr is None), "Either data or data_addr must be provided."
+        
         if data_addr is not None:
             with open(data_addr) as f:
                 data = json.load(f)
-        elif data is not None:
-            data = data
+        
         self.data = []
-        for user in tqdm(data, desc="Mering all profiles"):
-            if truncate_profile_size > 0 and len(user['profile']) > truncate_profile_size:
-                self.data += user['profile'][:truncate_profile_size]
+        for user in tqdm(data, desc="Merging all profiles"):
+            profile = user['profile']
+            
+            if self.training_ratio is not None:
+                profile_len = len(profile)
+                split_index = int(profile_len * self.training_ratio)
+                
+                # If the split leaves 0 or 1 samples for validation, fall back to a 50/50 split
+                if split_index == profile_len or profile_len - split_index == 1:
+                    split_index = int(profile_len * 0.5)
+                
+                if self.val:
+                    # Append the validation part of the profile
+                    self.data += profile[split_index:]
+                else:
+                    # Append the training part of the profile
+                    self.data += profile[:split_index]
+            
+            elif truncate_profile_size > 0 and len(profile) > truncate_profile_size:
+                self.data += profile[:truncate_profile_size]
             else:
-                self.data += user['profile']
+                self.data += profile
+                
         self.i_key, self.o_key = get_io_keys(self.task)
 
     def __getitem__(self, index):
