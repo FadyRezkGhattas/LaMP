@@ -7,16 +7,18 @@ from transformers import AutoModelForSeq2SeqLM, AutoTokenizer, Seq2SeqTrainer, S
 from transformers.data.data_collator import DataCollatorForSeq2Seq
 from torch.utils.data import Subset
 
+import sys
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from metrics.utils import get_metrics
 from prompts.prompts import create_prompt_generator as create_prompt_generator_query
 from prompts.singular_prompts import create_prompt_generator as create_prompt_generator_profile
-from data.datasets import GeneralSeq2SeqProfilesDataset, GeneralSeq2SeqDataset, create_preprocessor, convert_to_hf_dataset
+from data.datasets import GeneralSeq2SeqProfileDataset, GeneralSeq2SeqProfilesDataset, GeneralSeq2SeqDataset, create_preprocessor, convert_to_hf_dataset
 
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--exp_name', type=str, default="dev_query")
 parser.add_argument("--data_addr", default="./data_raw/user/LaMP_2/dev_questions_merged.json")
-parser.add_argument("--subset", choices=['profile', 'query'], default='query', help="Whether to evaluate on user profiles or queries")
+parser.add_argument("--subset", choices=['profile', 'query'], default='profile', help="Whether to evaluate on user profiles or queries")
 parser.add_argument("--model_name", default='./experiments/LaMP-2/finetune_all_train_user_profiles/checkpoint-32000')
 parser.add_argument('--truncate_profile_size', type=int, default=-1, help='if > 0, then the profile size is truncated to max of given value.')
 parser.add_argument("--task", default='LaMP-2')
@@ -27,7 +29,7 @@ parser.add_argument("--max_length", type = int, default = 512)
 parser.add_argument("--generation_num_beams", type = int, default = 4)
 parser.add_argument("--cache_dir", default = "./cache")
 # If we need to compute performance on samples that only has adapters, then pass a model zoo directory
-parser.add_argument('--model_zoo_addr', type=str, default='experiments/LaMP-2/model_zoo/r_6_alpha_16_lr_0.01_epochs_20_sch_linear/ckpts', help='If model zoo directory is provided (a folder with per user adapter), then performance only on users that have an adapter/folder in the model zoo are computed')
+parser.add_argument('--model_zoo_addr', type=str, default=None, help='If model zoo directory is provided (a folder with per user adapter), then performance only on users that have an adapter/folder in the model zoo are computed')
 
 if __name__ == "__main__":
     opts = parser.parse_args()
@@ -38,7 +40,7 @@ if __name__ == "__main__":
 
     # Load model, tokenizer, collator, and raw dict data
     model = AutoModelForSeq2SeqLM.from_pretrained(opts.model_name, cache_dir=opts.cache_dir)
-    tokenizer = AutoTokenizer.from_pretrained(opts.model_name, cache_dir=opts.cache_dir)
+    tokenizer = AutoTokenizer.from_pretrained('google/flan-t5-base', cache_dir=opts.cache_dir)
 
     collator = DataCollatorForSeq2Seq(tokenizer = tokenizer, model = model)
 
@@ -50,7 +52,7 @@ if __name__ == "__main__":
         dataset = GeneralSeq2SeqDataset(opts.data_addr, True, opts.task, prompt_generator)
     elif opts.subset == 'profile':
         prompt_generator = create_prompt_generator_profile(tokenizer)
-        dataset = GeneralSeq2SeqProfilesDataset(opts.task, prompt_generator, data_addr=opts.data_addr, truncate_profile_size=opts.truncate_profile_size)
+        dataset = GeneralSeq2SeqProfilesDataset(opts.task, prompt_generator, data_addr=opts.data_addr, truncate_profile_size=opts.truncate_profile_size, val=True, training_ratio=0.8)
     
     if opts.model_zoo_addr is not None:
         users = os.listdir(opts.model_zoo_addr)
