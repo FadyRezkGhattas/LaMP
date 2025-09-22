@@ -24,7 +24,7 @@ from prompts.singular_prompts import create_prompt_generator
 from load_adapters import tensorize_loraxs_adapter, ADAPTERS_KEYS
 from data.datasets import GeneralSeq2SeqProfileDataset, create_preprocessor, convert_to_hf_dataset
 
-from diffusion.net import get_model
+from diffusion.get_diffusion_net import get_model
 from diffusion.gaussian_diffusion import GaussianDiffusion
 from diffusion.sample import posterior_sample
 
@@ -32,9 +32,9 @@ import warnings
 warnings.filterwarnings("ignore")
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--exp_name", default="diff", help="used to log results in ./experiments/{task}/{dataset_name}_stage_4_{exp_name}")
+parser.add_argument("--exp_name", default="dps", help="used to log results in ./experiments/{task}/{dataset_name}_stage_4_{exp_name}")
 parser.add_argument("--data_addr", default="./data_raw/user/LaMP_2/dev_questions_merged.json")
-parser.add_argument("--model_name", default='./experiments/LaMP-2/finetune_all_train_user_profiles/checkpoint-32000')
+parser.add_argument("--model_name", default='FadyRezk/lamp2-steel')
 parser.add_argument("--svd_pth", default='./experiments/fixed_adapter')
 parser.add_argument("--use_bf16", default=True)
 parser.add_argument("--from_user_id", type=int, default=0, help="Train model starting from this user index.")
@@ -52,25 +52,26 @@ parser.add_argument('--profile_training_ratio', type=float, default=0.8, help='A
 
 # diffusion model and model zoo
 parser.add_argument('--reverse_z_score', type=bool, default=True, help='If True, the lmdb dataset statistics are computed to reverse z-score of model')
-parser.add_argument('--lmdb_addr', type=str, default='lmdb_data/LaMP-2-final')
+parser.add_argument('--lmdb_addr', type=str, default='lmdb_data/LaMP-2-final-4x3l-10ksamples-diff-samples')
 parser.add_argument('--truncate_lmdb_dataset', type=int, default=-1, help='if > 0, then the lmdb dataset will be subsampled to have len=truncate_lmdb_dataset.')
-parser.add_argument('--diff_ckpt', type=str, default='/home/CORP/fady.rezk/Desktop/LaMP/experiments/diffusion_ckpts/LaMP-2_normalize_data_3x_241007_204226/final_ckpt.pt', help='path to diffusion model for sampling model zoo')
-parser.add_argument('--diff_hdim', type=int, default=7680, help='hidden dim of diff net')
+parser.add_argument('--diff_ckpt', type=str, default='debugging/diff_ckpts_lamp2/final_ckpt.pt', help='path to diffusion model for sampling model zoo')
+parser.add_argument('--diff_net_arch', type=str, default='mlp', choices=['mlp', 'transformer'])
+parser.add_argument('--diff_hdim', type=int, default=10240, help='hidden dim of diff net')
 parser.add_argument('--diff_nhids', type=int, default=3, help='num of hidden layers in diff net')
 parser.add_argument('--diff_odim', type=int, default=2592, help='size of input and output dimensionality of the diffusion model')
 parser.add_argument('--cand_size', type=int, default=1, help='size of input and output dimensionality of the diffusion model')
-parser.add_argument('--timestep_dps', type=int, default=10, help='size of input and output dimensionality of the diffusion model')
+parser.add_argument('--timestep_dps', type=int, default=50, help='size of input and output dimensionality of the diffusion model')
 
 def collect_grads(model):
     """Collects gradients from adapter parameters."""
     grad_list = []
     # Ensure you are iterating over the correct model that has the adapter loaded
     for name, param in model.named_parameters():
-        if name in ADAPTERS_KEYS:
+        if name in ADAPTERS_KEYS and param.grad is not None:
             grad_list.append(param.grad.data.view(-1)) # Flatten and append
             
     if not grad_list:
-        return torch.tensor([]) # Return empty tensor if no grads found
+        return torch.tensor([], device='cuda') # Return empty tensor if no grads found
         
     return torch.cat(grad_list)
 
@@ -118,7 +119,7 @@ def get_adapter_prediction(opts, original_model, tokenizer, adapter, query_data)
     inputs = tokenizer(query_data["source"], truncation=True, max_length=opts.max_length, return_tensors="pt").to('cuda')
     outputs = original_model.generate(**inputs, num_beams=opts.generation_num_beams, generation_config=generation_config, max_new_tokens=opts.max_generation_length)
     outputs = outputs.to('cpu')
-    tokenized_prediction = F.pad(outputs[0], (tokenizer.pad_token_id, opts.max_generation_length - len(outputs[0])))
+    tokenized_prediction = F.pad(outputs[0], (0, opts.max_generation_length - len(outputs[0])), 'constant', tokenizer.pad_token_id)
     return tokenized_prediction
 
 if __name__ == '__main__':
@@ -231,9 +232,8 @@ if __name__ == '__main__':
             }, file, indent = 4)
     txt_predictions = tokenizer.batch_decode(tokenized_predictions, skip_special_tokens=True)
     
-    tokenized_labels = tokenizer(txt_labels)['input_ids']
-    tokenized_labels = np.array([np.pad(torch.tensor(x), (tokenizer.pad_token_id, opts.max_generation_length - len(x))) for x in tokenized_labels])
-    results = compute_metrics((tokenized_predictions, tokenized_labels))
+    tokenized_labels = tokenizer(txt_labels, padding='longest', max_length=opts.max_generation_length, truncation=True, return_tensors='pt')['input_ids']
+    results = compute_metrics((np.array(tokenized_predictions), np.array(tokenized_labels)))
     print(results)
     
     with open(os.path.join(output_dir, f'{opts.exp_name}results.json'), 'w') as file:
