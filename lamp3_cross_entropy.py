@@ -30,6 +30,10 @@ from lora_xs.initialization_utils import find_and_initialize
 from prompts.singular_prompts import create_prompt_generator
 from torch.utils.data import DataLoader
 
+# tf32 matmuls: ~2x faster on ampere+ with negligible change to the losses
+torch.backends.cuda.matmul.allow_tf32 = True
+# dataloader workers are forked after the tokenizer is used; avoid the fork deadlock warning
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--data_addr", default="./data_raw/user/LaMP_3/dev_questions_merged.json")
@@ -50,6 +54,9 @@ parser.add_argument('--results_addr', type=str, default='experiments/LaMP-3/sgd_
 parser.add_argument("--algorithm", type=str, choices=['zoo_selection', 'lora_hub', 'ckpts'])
 # the lmdb data used if algorithm is zoo_selection
 parser.add_argument("--lmdb_addr", type=str, default='lmdb_data/LaMP-3-final')
+# folder name (inside results_addr) for per-user outputs. per_user_cross_entropy holds results computed at the wrong decoder position (1 instead of 0) and without an attention mask.
+parser.add_argument("--output_name", type=str, default='per_user_cross_entropy_fixed')
+parser.add_argument("--num_workers", type=int, default=4)
 
 def get_lamp3_labels_vocab_indices(tokenizer):
     vocab_indices_of_token = []
@@ -78,13 +85,16 @@ def get_adapter_metrics(user_model, dataloader, lamp3_vocab_indices, tokenizer):
     '''
     losses = torch.tensor([]).to('cuda')
     for i, batch in enumerate(dataloader):
-        input_ids, labels = batch['input_ids'], batch['labels']
+        input_ids, attention_mask, labels = batch['input_ids'], batch['attention_mask'], batch['labels']
         input_ids = input_ids.to('cuda')
+        attention_mask = attention_mask.to('cuda')
         labels = labels.to('cuda')
-        logits = user_model(input_ids=input_ids, labels=labels).logits
+        # without the attention mask the encoder attends to padding, so each sample's logits depend on the rest of its batch
+        logits = user_model(input_ids=input_ids, attention_mask=attention_mask, labels=labels).logits
         # grab the logits of the first generated token and subset over lamp3 generation vocab [1..5].
         # this converts the generation to a classification problem
-        logits_lamp3 = logits[:, 1, lamp3_vocab_indices]
+        # t5 shifts labels right to build decoder inputs ([pad, digit]), so position 0 predicts the digit and position 1 predicts </s>
+        logits_lamp3 = logits[:, 0, lamp3_vocab_indices]
         # the labels have [lamp3 digit token, </s>]. get the int representaiton
         labels = labels[:,0, None]
         labels_decoded = tokenizer.batch_decode(labels[:,0]) # all tokenized digits 1..5 get [digit token, </s>] so we skip the drop the second axis
@@ -152,6 +162,16 @@ def load_adapter_based_on_method(user_id, original_model, model_zoo, opts):
     else:
         raise ValueError(f'Got {opts.algorithm} but should be in [zoo_selection, lora_hub, ckpts]')
 
+def make_length_sorted_dataloader(data, collate_fn, batch_size, num_workers):
+    # batches of similar-length prompts get padded far less. order doesn't matter since the metric is a mean over samples.
+    # profile text length is a cheap proxy for token length. the query set (val=True) is a single sample, so it isn't sorted.
+    if data.val:
+        sampler = None
+        num_workers = 0
+    else:
+        sampler = sorted(range(len(data)), key=lambda i: len(data.data['profile'][i][data.i_key]))
+    return DataLoader(data, batch_size=batch_size, sampler=sampler, collate_fn=collate_fn, drop_last=False, num_workers=num_workers)
+
 def preprocess_dataset(examples, tokenizer, max_length):
     inputs = [example["source"] for example in examples]
     targets = [example["target"] for example in examples]
@@ -160,8 +180,8 @@ def preprocess_dataset(examples, tokenizer, max_length):
 
 if __name__ == '__main__':
     opts = parser.parse_args()
-    log_files_pth = os.path.join(opts.results_addr, 'per_user_cross_entropy')
-    with open(os.path.join(opts.results_addr, "cross_entropy_hyperparameters.json"), 'w') as f:
+    log_files_pth = os.path.join(opts.results_addr, opts.output_name)
+    with open(os.path.join(opts.results_addr, f"{opts.output_name}_hyperparameters.json"), 'w') as f:
         json.dump(vars(opts), f)
 
     print("Loading Model")
@@ -224,12 +244,12 @@ if __name__ == '__main__':
 
             # Get support performance
             data = GeneralSeq2SeqProfileDataset(task, prompt_generator, val=False, data=user_data[user_id], truncate_profile_size=opts.truncate_profile_size)
-            dataloader = DataLoader(data, batch_size=opts.per_device_batch_size, collate_fn=collate_fn, drop_last=False)
+            dataloader = make_length_sorted_dataloader(data, collate_fn, opts.per_device_batch_size, opts.num_workers)
             support_results = get_adapter_metrics(user_model, dataloader, lamp3_vocab_indices, tokenizer)
 
             # Get query performance
             data = GeneralSeq2SeqProfileDataset(task, prompt_generator, val=True, data=user_data[user_id], truncate_profile_size=opts.truncate_profile_size)
-            dataloader = DataLoader(data, batch_size=opts.per_device_batch_size, collate_fn=collate_fn, drop_last=False)
+            dataloader = make_length_sorted_dataloader(data, collate_fn, opts.per_device_batch_size, opts.num_workers)
             query_results = get_adapter_metrics(user_model, dataloader, lamp3_vocab_indices, tokenizer)
             
             if not os.path.exists(log_files_pth):
